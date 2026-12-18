@@ -329,7 +329,7 @@ async function testBlogSystem() {
 
     const TOKENS = ['TITLE', 'DEK', 'DATE', 'DATE_ISO', 'SERIES_TAG', 'CANONICAL_URL',
         'COVER_URL', 'HERO_FIGURE', 'TAGS_HTML', 'READ_TIME', 'CONTENT_HTML',
-        'PREV_LINK', 'NEXT_LINK', 'EA_PUBLISHER'];
+        'JSON_LD', 'PREV_LINK', 'NEXT_LINK', 'EA_PUBLISHER'];
 
     try {
         const template = await fs.promises.readFile(path.join(__dirname, 'scripts/post-template.html'), 'utf8');
@@ -536,6 +536,609 @@ async function testBlogSystem() {
     }
 }
 
+async function testSeoCrawlAndWorkflow() {
+    info('Testing sitemap, crawl directives and workflow parity...');
+    const root = __dirname;
+    const queue = JSON.parse(await fs.promises.readFile(path.join(root, 'posts/queue.json'), 'utf8'));
+    const published = queue.posts.filter(p => p.status === 'published');
+    const newestIso = published.map(p => p.date).sort().slice(-1)[0];
+
+    try {
+        const sitemap = await fs.promises.readFile(path.join(root, 'sitemap.xml'), 'utf8');
+        const blocks = [...sitemap.matchAll(/<url>([\s\S]*?)<\/url>/g)].map(m => m[1]);
+        const locs = blocks.map(b => (b.match(/<loc>([\s\S]*?)<\/loc>/) || [])[1] || '');
+        const expectedLocs = [`${queue.site}/`, `${queue.site}/blog`,
+            ...published.map(p => `${queue.site}/posts/${p.slug}`)];
+        const sameSet = locs.length === expectedLocs.length
+            && [...locs].sort().every((l, i) => l === [...expectedLocs].sort()[i]);
+        const rawAmp = sitemap.replace(/&(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);/g, '').includes('&');
+        const balanced = ['url', 'loc', 'lastmod'].every(t =>
+            (sitemap.match(new RegExp(`<${t}>`, 'g')) || []).length === (sitemap.match(new RegExp(`</${t}>`, 'g')) || []).length);
+        const structureOk = sitemap.startsWith('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">')
+            && sitemap.trimEnd().endsWith('</urlset>')
+            && !/<(?:changefreq|priority)>/.test(sitemap)
+            && !/\{\{[A-Z_]+\}\}/.test(sitemap)
+            && !rawAmp && balanced;
+        if (structureOk) {
+            pass('SEO: sitemap XML structure', 'urlset 0.9, balanced tags, no ignored tags/tokens');
+        } else {
+            fail('SEO: sitemap XML structure', `balanced=${balanced}, rawAmp=${rawAmp}, ignored=${/<(?:changefreq|priority)>/.test(sitemap)}, tokens=${/\{\{\w+\}\}/.test(sitemap)}`);
+        }
+        if (sameSet) {
+            pass('SEO: sitemap exact locs', `${locs.length} canonical URL(s), queued/external excluded`);
+        } else {
+            fail('SEO: sitemap exact locs', `got [${locs.join(', ')}], expected [${expectedLocs.join(', ')}]`);
+        }
+        const lastmodProblems = blocks.map((b, i) => {
+            const loc = locs[i];
+            const lm = (b.match(/<lastmod>([^<]+)<\/lastmod>/) || [])[1] || '';
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(lm)) return `${loc} missing/bad lastmod (${lm})`;
+            const post = published.find(p => loc === `${queue.site}/posts/${p.slug}`);
+            const want = post ? post.date : newestIso;
+            return lm === want ? null : `${loc} lastmod ${lm} != ${want}`;
+        }).filter(Boolean);
+        if (lastmodProblems.length === 0) {
+            pass('SEO: sitemap lastmod', `every URL dated; home/blog = ${newestIso}`);
+        } else {
+            fail('SEO: sitemap lastmod', lastmodProblems.join('; '));
+        }
+    } catch (error) {
+        fail('SEO: sitemap', `Error reading sitemap: ${error.message}`);
+    }
+
+    try {
+        const src = await fs.promises.readFile(path.join(root, 'scripts/publish.js'), 'utf8');
+        const guarded = /if\s*\(\s*require\.main\s*===\s*module\s*\)/.test(src);
+        const mod = require(path.join(root, 'scripts/publish.js'));
+        const hasHelpers = typeof mod.escXml === 'function' && typeof mod.renderSitemap === 'function';
+        if (!hasHelpers || !guarded) {
+            fail('SEO: sitemap render helpers', `escXml/renderSitemap exported=${hasHelpers}, CLI guarded=${guarded}`);
+        } else {
+            const xml = mod.renderSitemap('https://example.test/?a=1&b=<x>',
+                [{ url: '/posts/a&b<c', iso: '2026-02-03' }]);
+            const escaped = xml.includes('https://example.test/?a=1&amp;b=&lt;x&gt;/')
+                && xml.includes('/posts/a&amp;b&lt;c')
+                && !xml.includes('<x>') && !xml.includes('&b')
+                && !/<(?:changefreq|priority)>/.test(xml);
+            const empty = mod.renderSitemap('https://example.test', []);
+            const emptyOk = !empty.includes('<lastmod>') && (empty.match(/<url>/g) || []).length === 2
+                && empty.includes('<loc>https://example.test/</loc>') && empty.includes('<loc>https://example.test/blog</loc>');
+            if (escaped && emptyOk && mod.escXml('a&b<c>d') === 'a&amp;b&lt;c&gt;d') {
+                pass('SEO: sitemap render helpers', 'escapes &/<, non-default origin, empty set omits lastmod');
+            } else {
+                fail('SEO: sitemap render helpers', `escaped=${escaped}, emptyOk=${emptyOk}`);
+            }
+        }
+    } catch (error) {
+        fail('SEO: sitemap render helpers', `Error requiring publish.js: ${error.message}`);
+    }
+
+    try {
+        const robots = await fs.promises.readFile(path.join(root, 'robots.txt'), 'utf8');
+        if (/User-agent:\s*\*/.test(robots) && /Allow:\s*\//.test(robots) && !/Disallow:/i.test(robots)
+            && robots.includes(`Sitemap: ${queue.site}/sitemap.xml`)) {
+            pass('Crawl: robots.txt', 'allows crawling, points at absolute sitemap');
+        } else {
+            fail('Crawl: robots.txt', 'missing Allow / or absolute Sitemap or has Disallow');
+        }
+    } catch (error) {
+        fail('Crawl: robots.txt', `Error reading file: ${error.message}`);
+    }
+
+    try {
+        const notFound = await fs.promises.readFile(path.join(root, '404.html'), 'utf8');
+        const ok = /<meta name="robots" content="noindex, follow">/.test(notFound)
+            && !/rel="canonical"/.test(notFound) && !/property="og:/.test(notFound);
+        if (ok) {
+            pass('Crawl: 404 directives', 'noindex, follow without canonical/OG');
+        } else {
+            fail('Crawl: 404 directives', 'expected noindex, follow and no canonical/OG');
+        }
+    } catch (error) {
+        fail('Crawl: 404 directives', `Error reading file: ${error.message}`);
+    }
+
+    try {
+        const headers = await fs.promises.readFile(path.join(root, '_headers'), 'utf8');
+        const blocks = {};
+        let cur = null;
+        for (const line of headers.split(/\r?\n/)) {
+            if (!line.trim()) continue;
+            if (!/^\s/.test(line)) cur = line.trim();
+            else if (cur) blocks[cur] = (blocks[cur] || '') + line + '\n';
+        }
+        const robotsTag = 'X-Robots-Tag: index, follow, max-image-preview:large';
+        const missing = ['/*.html', '/', '/posts/*'].filter(p => {
+            const b = blocks[p] || '';
+            return !b.includes(robotsTag) || !b.includes("connect-src 'self'")
+                || /noindex/i.test(b) || !b.includes('Content-Security-Policy');
+        });
+        if (missing.length === 0 && !/noindex/i.test(headers)) {
+            pass('Crawl: _headers directives', 'indexable blocks keep index/follow + CSP connect-src self');
+        } else {
+            fail('Crawl: _headers directives', `bad or missing blocks: ${missing.join(', ') || 'stray noindex'}`);
+        }
+    } catch (error) {
+        fail('Crawl: _headers directives', `Error reading file: ${error.message}`);
+    }
+
+    try {
+        const redirects = await fs.promises.readFile(path.join(root, '_redirects'), 'utf8');
+        const legacyOk = redirects.split(/\r?\n/).some(l => /^\/index\.html\s+\/\s+301$/.test(l.trim()));
+        const blogOk = redirects.split(/\r?\n/).some(l => /^\/blog\.html\s+\/blog\s+301$/.test(l.trim()));
+        if (legacyOk && blogOk) {
+            pass('Crawl: _redirects', '/index.html -> / and /blog.html -> /blog are 301');
+        } else {
+            fail('Crawl: _redirects', `index.html rule=${legacyOk}, blog.html rule=${blogOk}`);
+        }
+    } catch (error) {
+        fail('Crawl: _redirects', `Error reading file: ${error.message}`);
+    }
+
+    try {
+        const ignore = await fs.promises.readFile(path.join(root, '.assetsignore'), 'utf8');
+        const lines = ignore.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+        const mustExclude = ['server.js', 'test.js', 'test.html', 'scripts/', '.git/', '.gitignore',
+            '.github/', '.nojekyll', '.assetsignore', 'README.md', 'CLAUDE.md', 'package.json', 'amplify.yml',
+            'wrangler.jsonc', 'posts/queue.json', 'posts/medium-backfill.json', 'posts/covers/STYLE.md', 'posts/drafts/'];
+        const missing = mustExclude.filter(x => !lines.includes(x));
+        if (missing.length === 0) {
+            pass('Crawl: .assetsignore non-content', `${mustExclude.length} dev/docs/queue paths excluded from upload`);
+        } else {
+            fail('Crawl: .assetsignore non-content', `Missing exclusions: ${missing.join(', ')}`);
+        }
+    } catch (error) {
+        fail('Crawl: .assetsignore non-content', `Error reading file: ${error.message}`);
+    }
+
+    try {
+        const wf = await fs.promises.readFile(path.join(root, '.github/workflows/publish.yml'), 'utf8');
+        const addLine = (wf.match(/git add ([^\n]+)/) || [])[1] || '';
+        const tokens = addLine.split(/\s+/).filter(Boolean);
+        const mustCommit = ['index.html', 'blog.html', 'sitemap.xml', 'feed.xml',
+            'posts/queue.json', 'posts/*.html', 'posts/covers/'];
+        const missing = mustCommit.filter(t => !tokens.includes(t));
+        if (missing.length === 0) {
+            pass('Workflow: commit parity', 'git add covers every published artifact incl. blog.html');
+        } else {
+            fail('Workflow: commit parity', `git add missing: ${missing.join(', ')}`);
+        }
+    } catch (error) {
+        fail('Workflow: commit parity', `Error reading workflow: ${error.message}`);
+    }
+}
+
+
+async function testSeoHeadsAndStructuredData() {
+    info('Testing page heads, social tags and structured data...');
+    const root = __dirname;
+    const queue = JSON.parse(await fs.promises.readFile(path.join(root, 'posts/queue.json'), 'utf8'));
+    const site = queue.site;
+    const published = queue.posts.filter(p => p.status === 'published');
+    const postFiles = (await fs.promises.readdir(path.join(root, 'posts')))
+        .filter(f => f.endsWith('.html')).sort();
+    const pages = [
+        { name: 'index.html', file: path.join(root, 'index.html'), canonical: `${site}/` },
+        { name: 'blog.html', file: path.join(root, 'blog.html'), canonical: `${site}/blog` },
+        ...postFiles.map(f => ({
+            name: `posts/${f}`, file: path.join(root, 'posts', f),
+            canonical: `${site}/posts/${f.replace(/\.html$/, '')}`
+        }))
+    ];
+    const contents = {};
+    try {
+        for (const p of pages) contents[p.name] = await fs.promises.readFile(p.file, 'utf8');
+    } catch (error) {
+        fail('SEO: head metadata', `Error reading pages: ${error.message}`);
+        return;
+    }
+
+    const metaContent = (html, key) => {
+        for (const m of html.matchAll(/<meta\s+([^>]+)>/gi)) {
+            const attrs = m[1];
+            const k = (attrs.match(/(?:name|property)="([^"]+)"/) || [])[1];
+            if (k === key) return (attrs.match(/content="([^"]*)"/) || [])[1] || '';
+        }
+        return undefined;
+    };
+    const canonicalOf = html => (html.match(/<link\s+rel="canonical"\s+href="([^"]+)"/) || [])[1];
+    const titleOf = html => (html.match(/<title>([^<]*)<\/title>/i) || [])[1];
+
+    {
+        const titles = pages.map(p => titleOf(contents[p.name]) || '');
+        const descs = pages.map(p => metaContent(contents[p.name], 'description') || '');
+        const problems = [];
+        if (pages.length !== 2 + published.length) {
+            problems.push(`page count ${pages.length} != ${2 + published.length}`);
+        }
+        if (new Set(titles).size !== titles.length || titles.some(t => !t.trim())) {
+            problems.push('titles not unique/non-empty');
+        }
+        if (new Set(descs).size !== descs.length || descs.some(d => !d.trim())) {
+            problems.push('descriptions not unique/non-empty');
+        }
+        if (problems.length === 0) {
+            pass('SEO: unique titles and descriptions', `${pages.length} pages each unique/non-empty`);
+        } else {
+            fail('SEO: unique titles and descriptions', problems.join('; '));
+        }
+    }
+
+    {
+        const problems = [];
+        for (const p of pages) {
+            const html = contents[p.name];
+            const c = canonicalOf(html);
+            if (c !== p.canonical) problems.push(`${p.name} canonical ${c} != ${p.canonical}`);
+            if (metaContent(html, 'og:url') !== c) problems.push(`${p.name} og:url != canonical`);
+            if (!String(c).startsWith(`${site}/`)) problems.push(`${p.name} canonical off-origin`);
+        }
+        if (problems.length === 0) {
+            pass('SEO: canonical and og:url', `all ${pages.length} self-referencing on ${site}`);
+        } else {
+            fail('SEO: canonical and og:url', problems.join('; '));
+        }
+    }
+
+    {
+        const required = ['og:title', 'og:description', 'og:site_name', 'og:type', 'og:image',
+            'twitter:card', 'twitter:title', 'twitter:description', 'twitter:image'];
+        const problems = [];
+        for (const p of pages) {
+            const html = contents[p.name];
+            const missing = required.filter(k => !(metaContent(html, k) || '').trim());
+            if (missing.length) problems.push(`${p.name} missing ${missing.join(', ')}`);
+            if (metaContent(html, 'twitter:card') !== 'summary_large_image') {
+                problems.push(`${p.name} twitter:card != summary_large_image`);
+            }
+            const ogImage = metaContent(html, 'og:image') || '';
+            const twImage = metaContent(html, 'twitter:image') || '';
+            if (!/^https:\/\//.test(ogImage)) problems.push(`${p.name} og:image not absolute https`);
+            if (ogImage !== twImage) problems.push(`${p.name} twitter:image != og:image`);
+            if (ogImage.startsWith(site)) {
+                const asset = path.join(root, new URL(ogImage).pathname);
+                if (!fs.existsSync(asset)) problems.push(`${p.name} og:image missing on disk: ${asset}`);
+            } else if (ogImage) {
+                problems.push(`${p.name} og:image off-origin`);
+            }
+        }
+        if (problems.length === 0) {
+            pass('SEO: OG/Twitter tags + images', `${pages.length} pages have full tags, large card, existing absolute images`);
+        } else {
+            fail('SEO: OG/Twitter tags + images', problems.join('; '));
+        }
+    }
+
+    {
+        const problems = [];
+        for (const p of pages) {
+            const html = contents[p.name];
+            const blocks = [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map(m => m[1]);
+            if (blocks.length !== 1) { problems.push(`${p.name} ld+json blocks=${blocks.length}`); continue; }
+            let data;
+            try {
+                data = JSON.parse(blocks[0]);
+            } catch (error) {
+                problems.push(`${p.name} invalid JSON-LD: ${error.message}`);
+                continue;
+            }
+            const nodes = Array.isArray(data['@graph']) ? data['@graph'] : [data];
+            const types = nodes.map(n => n['@type']);
+            if (p.name === 'index.html') {
+                if (!types.includes('WebSite') || !types.includes('Person')) {
+                    problems.push('index @graph missing WebSite/Person');
+                }
+                const ws = nodes.find(n => n['@type'] === 'WebSite') || {};
+                const person = nodes.find(n => n['@type'] === 'Person') || {};
+                if (ws.url !== `${site}/` || !ws.name) problems.push('index WebSite url/name');
+                if (person.name !== 'Nitish Agarwal' || person.url !== `${site}/`) problems.push('index Person name/url');
+            } else if (p.name === 'blog.html') {
+                const blog = nodes.find(n => n['@type'] === 'Blog');
+                if (!blog) problems.push('blog missing Blog JSON-LD');
+                else {
+                    if (blog.url !== `${site}/blog`) problems.push('blog url off-origin');
+                    if (!Array.isArray(blog.blogPost) || blog.blogPost.length !== published.length) {
+                        problems.push(`blog.blogPost length ${blog.blogPost && blog.blogPost.length} != ${published.length}`);
+                    } else {
+                        const urls = blog.blogPost.map(b => b.url);
+                        for (const pub of published) {
+                            if (!urls.includes(`${site}/posts/${pub.slug}`)) problems.push(`blog.blogPost missing ${pub.slug}`);
+                        }
+                        if (blog.blogPost.some(b => b['@type'] !== 'BlogPosting' || !b.headline || !b.datePublished)) {
+                            problems.push('blog.blogPost entries missing BlogPosting fields');
+                        }
+                    }
+                }
+            } else {
+                const slug = p.name.replace(/^posts\//, '').replace(/\.html$/, '');
+                const pub = published.find(x => x.slug === slug);
+                const post = nodes.find(n => n['@type'] === 'BlogPosting');
+                if (!post) { problems.push(`${slug} missing BlogPosting`); continue; }
+                const req = [
+                    ['headline', post.headline === (pub && pub.title)],
+                    ['description', !!post.description],
+                    ['url', post.url === p.canonical],
+                    ['datePublished', post.datePublished === (pub && pub.date)],
+                    ['dateModified', post.dateModified === post.datePublished && !!post.dateModified],
+                    ['author.name', !!(post.author && post.author.name === 'Nitish Agarwal')],
+                    ['author.url', !!(post.author && post.author.url === `${site}/`)],
+                    ['publisher', !!(post.publisher && post.publisher.name)],
+                    ['image', typeof post.image === 'string' && post.image.startsWith(`${site}/`)],
+                    ['mainEntityOfPage', !!(post.mainEntityOfPage && (post.mainEntityOfPage === p.canonical || post.mainEntityOfPage['@id'] === p.canonical))]
+                ];
+                for (const [field, ok] of req) if (!ok) problems.push(`${slug} JSON-LD ${field}`);
+                if (typeof post.image === 'string' && post.image.startsWith(site)) {
+                    if (!fs.existsSync(path.join(root, new URL(post.image).pathname))) problems.push(`${slug} JSON-LD image missing on disk`);
+                }
+            }
+        }
+        if (problems.length === 0) {
+            pass('SEO: JSON-LD per page', `index WebSite+Person, blog Blog (${published.length} posts), posts BlogPosting complete`);
+        } else {
+            fail('SEO: JSON-LD per page', problems.join('; '));
+        }
+    }
+
+    {
+        const leftover = pages.filter(p => /\{\{[A-Z_]+\}\}/.test(contents[p.name])).map(p => p.name);
+        if (leftover.length === 0) {
+            pass('SEO: no template tokens', `all ${pages.length} pages resolved`);
+        } else {
+            fail('SEO: no template tokens', `leftover in ${leftover.join(', ')}`);
+        }
+    }
+
+    try {
+        const template = await fs.promises.readFile(path.join(root, 'scripts/post-template.html'), 'utf8');
+        const publishSrc = await fs.promises.readFile(path.join(root, 'scripts/publish.js'), 'utf8');
+        const checkSrc = (publishSrc.match(/function check\(\) \{[\s\S]*?\n\}/) || [''])[0];
+        const problems = [];
+        if (!template.includes('{{JSON_LD}}')) problems.push('template missing {{JSON_LD}}');
+        if (template.includes('{{SITE_URL}}')) problems.push('template has {{SITE_URL}}');
+        if (template.includes('res-blog.nitishagar.workers.dev')) problems.push('template has literal origin');
+        if (!checkSrc.includes("'JSON_LD'")) problems.push('check() does not require JSON_LD');
+        const { spawnSync } = require('child_process');
+        const res = spawnSync(process.execPath, [path.join(root, 'scripts/publish.js'), '--check'], { encoding: 'utf8' });
+        if (res.status !== 0) problems.push(`--check exit ${res.status}: ${(res.stderr || res.stdout || '').trim()}`);
+        if (problems.length === 0) {
+            pass('SEO: template/check parity', 'JSON_LD required by check(), no literal origin or SITE_URL');
+        } else {
+            fail('SEO: template/check parity', problems.join('; '));
+        }
+    } catch (error) {
+        fail('SEO: template/check parity', `Error: ${error.message}`);
+    }
+
+    try {
+        const mod = require(path.join(root, 'scripts/publish.js'));
+        if (typeof mod.renderPostPage !== 'function') {
+            fail('SEO: renderPostPage escaping/origin', 'renderPostPage not exported');
+        } else {
+            const queueT = {
+                site: 'https://example.test', series: 'Test series', posts: [
+                    { slug: 'prev-post', no: 10, source: 'x', status: 'published', date: '2026-01-01', title: 'Prev' },
+                    { slug: 'new-post', no: 11, source: 'y', status: 'published', date: '2026-01-02', title: 'Old' }
+                ]
+            };
+            const entryT = queueT.posts[1];
+            const nasty = 'He said "hi" & <b>\\slash</b> </script>';
+            const nastyDek = 'Dek with "quotes", \\slash & <tag> </script>';
+            const fm = { title: nasty, dek: nastyDek, tags: ['A&B'], cover: 'posts/covers/new.jpg' };
+            const html = mod.renderPostPage(queueT, entryT, fm, '# Body\n\nWords here.', '2026-01-02');
+            const problems = [];
+            if (html.includes('res-blog.nitishagar.workers.dev')) problems.push('leaked default origin');
+            if (!html.includes('https://example.test/posts/new-post')) problems.push('missing custom origin URL');
+            if (/\{\{[A-Z_]+\}\}/.test(html)) problems.push('unresolved token');
+            const blocks = [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map(m => m[1]);
+            if (blocks.length !== 1) problems.push(`ld+json blocks=${blocks.length}`);
+            else {
+                const raw = blocks[0];
+                if (raw.includes('</script>')) problems.push('raw </script> in JSON-LD');
+                try {
+                    const data = JSON.parse(raw);
+                    if (data.headline !== nasty) problems.push('headline round-trip mismatch');
+                    if (data.description !== nastyDek) problems.push('description round-trip mismatch');
+                    if (data['@type'] !== 'BlogPosting') problems.push('not BlogPosting');
+                    if (!data.author || data.author.url !== 'https://example.test/') {
+                        problems.push('author.url not derived from queue.site');
+                    }
+                } catch (error) {
+                    problems.push(`JSON.parse failed: ${error.message}`);
+                }
+            }
+            if (!html.includes('<title>He said &quot;hi&quot; &amp; &lt;b&gt;\\slash&lt;/b&gt; &lt;/script&gt; — Nitish Agarwal</title>')) {
+                problems.push('title not HTML-escaped');
+            }
+            if (problems.length === 0) {
+                pass('SEO: renderPostPage escaping/origin', 'special chars + </script> safe, custom-origin JSON-LD');
+            } else {
+                fail('SEO: renderPostPage escaping/origin', problems.join('; '));
+            }
+        }
+    } catch (error) {
+        fail('SEO: renderPostPage escaping/origin', `Error: ${error.message}`);
+    }
+}
+
+
+async function testSeoAudit() {
+    info('Testing cross-page origin, internal links, trackers and tokens...');
+    const root = __dirname;
+    const queue = JSON.parse(await fs.promises.readFile(path.join(root, 'posts/queue.json'), 'utf8'));
+    const site = queue.site;
+    const published = queue.posts.filter(p => p.status === 'published');
+    const postFiles = (await fs.promises.readdir(path.join(root, 'posts')))
+        .filter(f => f.endsWith('.html')).sort();
+    const seoPages = ['index.html', 'blog.html', ...postFiles.map(f => `posts/${f}`)];
+    const allPages = [...seoPages, '404.html'];
+    const contents = {};
+    for (const name of allPages) contents[name] = await fs.promises.readFile(path.join(root, name), 'utf8');
+
+    const metaContent = (html, key) => {
+        for (const m of html.matchAll(/<meta\s+([^>]+)>/gi)) {
+            const attrs = m[1];
+            const k = (attrs.match(/(?:name|property)="([^"]+)"/) || [])[1];
+            if (k === key) return (attrs.match(/content="([^"]*)"/) || [])[1] || '';
+        }
+        return undefined;
+    };
+    const canonicalOf = html => (html.match(/<link\s+rel="canonical"\s+href="([^"]+)"/) || [])[1] || '';
+
+    try {
+        const problems = [];
+        if (site !== SITE_URL) problems.push(`queue.site ${site} != SITE_URL ${SITE_URL}`);
+        const checkSiteUrl = (label, value) => {
+            if (typeof value !== 'string' || !value.startsWith(`${site}`)) {
+                problems.push(`${label} off-origin: ${String(value)}`);
+            }
+        };
+        for (const name of seoPages) {
+            const html = contents[name];
+            const c = canonicalOf(html);
+            checkSiteUrl(`${name} canonical`, c);
+            checkSiteUrl(`${name} og:url`, metaContent(html, 'og:url'));
+            checkSiteUrl(`${name} og:image`, metaContent(html, 'og:image'));
+            checkSiteUrl(`${name} twitter:image`, metaContent(html, 'twitter:image'));
+            const blocks = [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map(m => m[1]);
+            for (const raw of blocks) {
+                let data;
+                try { data = JSON.parse(raw); } catch { problems.push(`${name} JSON-LD unparsable`); continue; }
+                const walk = (node, path) => {
+                    if (Array.isArray(node)) return node.forEach((v, i) => walk(v, `${path}[${i}]`));
+                    if (!node || typeof node !== 'object') return;
+                    for (const [k, v] of Object.entries(node)) {
+                        if (['url', 'image', '@id'].includes(k) && typeof v === 'string') {
+                            checkSiteUrl(`${name} JSON-LD ${path}.${k}`, v);
+                        } else if (k === 'mainEntityOfPage') {
+                            if (typeof v === 'string') checkSiteUrl(`${name} JSON-LD ${path}.mainEntityOfPage`, v);
+                            else walk(v, `${path}.${k}`);
+                        } else {
+                            walk(v, `${path}.${k}`);
+                        }
+                    }
+                };
+                walk(data, '$');
+            }
+        }
+        const sitemap = await fs.promises.readFile(path.join(root, 'sitemap.xml'), 'utf8');
+        const locs = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(m => m[1]);
+        if (locs.length === 0) problems.push('sitemap has no locs');
+        for (const loc of locs) checkSiteUrl('sitemap loc', loc);
+        const robots = await fs.promises.readFile(path.join(root, 'robots.txt'), 'utf8');
+        if (!robots.includes(`Sitemap: ${site}/sitemap.xml`)) problems.push('robots sitemap URL off-origin');
+        for (const m of robots.matchAll(/https?:\/\/[^\s]+/g)) checkSiteUrl('robots URL', m[0]);
+        const feed = await fs.promises.readFile(path.join(root, 'feed.xml'), 'utf8');
+        const feedLinks = [...feed.matchAll(/<(?:link|guid)>([^<]+)<\/(?:link|guid)>/g)].map(m => m[1]);
+        if (feedLinks.length < 2 + published.length) problems.push(`feed links too few (${feedLinks.length})`);
+        for (const u of feedLinks) checkSiteUrl('feed link/guid', u);
+        const channelTitle = (feed.match(/<channel>[\s\S]*?<title>[^<]+<\/title>\s*<link>([^<]+)<\/link>/) || [])[1];
+        if (channelTitle !== `${site}/`) problems.push(`feed channel link ${channelTitle} != ${site}/`);
+        if (problems.length === 0) {
+            pass('SEO: cross-page origin', `head/JSON-LD/sitemap/robots/feed all on ${site}`);
+        } else {
+            fail('SEO: cross-page origin', problems.join('; '));
+        }
+    } catch (error) {
+        fail('SEO: cross-page origin', `Error: ${error.message}`);
+    }
+
+    try {
+        const problems = [];
+        let checked = 0;
+        for (const name of allPages) {
+            const pageAbs = path.join(root, name);
+            const html = contents[name];
+            for (const m of html.matchAll(/(?:href|src)="([^"]+)"/g)) {
+                const rawUrl = m[1].trim();
+                if (!rawUrl || rawUrl.startsWith('#') || /^(?:https?:|mailto:|tel:|data:|javascript:)/i.test(rawUrl)) continue;
+                const urlPath = rawUrl.split(/[?#]/)[0];
+                if (!urlPath) continue;
+                checked++;
+                if (/\.html$/i.test(urlPath)) problems.push(`${name} links to html URL ${rawUrl}`);
+                const target = urlPath.startsWith('/')
+                    ? path.join(root, urlPath)
+                    : path.join(path.dirname(pageAbs), urlPath);
+                let resolved = target;
+                if (resolved === root) resolved = path.join(root, 'index.html');
+                if (!fs.existsSync(resolved)) {
+                    if (!path.extname(resolved) && fs.existsSync(`${resolved}.html`)) resolved = `${resolved}.html`;
+                    else if (fs.existsSync(target) && fs.statSync(target).isDirectory()
+                        && fs.existsSync(path.join(target, 'index.html'))) resolved = path.join(target, 'index.html');
+                }
+                if (!fs.existsSync(resolved)) problems.push(`${name} broken ${rawUrl}`);
+            }
+            if (/\{\{[A-Z_]+\}\}/.test(html)) problems.push(`${name} leftover template token`);
+        }
+        if (problems.length === 0) {
+            pass('SEO: internal links resolve', `${checked} internal href/src across ${allPages.length} pages, no .html links/tokens`);
+        } else {
+            fail('SEO: internal links resolve', problems.join('; '));
+        }
+    } catch (error) {
+        fail('SEO: internal links resolve', `Error: ${error.message}`);
+    }
+
+    try {
+        const problems = [];
+        const headers = await fs.promises.readFile(path.join(root, '_headers'), 'utf8');
+        for (const name of allPages) {
+            const html = contents[name];
+            if (!html.includes('Static site · No trackers')) problems.push(`${name} missing no-trackers footer`);
+            if (/<script\b[^>]*\bsrc="https?:\/\//i.test(html)) problems.push(`${name} external script tag`);
+            if (/(googletagmanager|google-analytics|gtag\(|adsbygoogle)/i.test(html)) problems.push(`${name} tracker reference`);
+        }
+        const directives = [...headers.matchAll(/connect-src ([^;]+)/g)].map(m => m[1].trim());
+        if (directives.length < 3 || directives.some(d => d !== "'self'")) {
+            problems.push(`connect-src directives: ${directives.join(' | ')}`);
+        }
+        if (/(googletagmanager|google-analytics|gtag\(|adsbygoogle)/i.test(headers)) problems.push('_headers tracker reference');
+        if (problems.length === 0) {
+            pass('SEO: no trackers/CSP intact', `footer string present, connect-src self on ${directives.length} blocks, no third-party scripts`);
+        } else {
+            fail('SEO: no trackers/CSP intact', problems.join('; '));
+        }
+    } catch (error) {
+        fail('SEO: no trackers/CSP intact', `Error: ${error.message}`);
+    }
+
+    try {
+        const problems = [];
+        const blogDesc = 'Posts on what breaks when agents meet production — each one from a real incident, each with a checklist.';
+        const blogHtml = contents['blog.html'];
+        const fields = {
+            'meta description': metaContent(blogHtml, 'description'),
+            'og:description': metaContent(blogHtml, 'og:description'),
+            'twitter:description': metaContent(blogHtml, 'twitter:description')
+        };
+        for (const [label, value] of Object.entries(fields)) {
+            if (value !== blogDesc) problems.push(`blog ${label} = ${JSON.stringify(value)}`);
+            if (/\b(?:\d+|One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten|Eleven|Twelve)\s+posts\s+on what breaks/i.test(value || '')) {
+                problems.push(`blog ${label} has numeric post count`);
+            }
+        }
+        const blogLdRaw = (blogHtml.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/) || [])[1] || '';
+        try {
+            const blogLd = JSON.parse(blogLdRaw);
+            if (blogLd.description !== blogDesc) problems.push(`blog Blog JSON-LD description = ${JSON.stringify(blogLd.description)}`);
+        } catch (error) {
+            problems.push(`blog Blog JSON-LD unparsable: ${error.message}`);
+        }
+        const indexFeed = contents['index.html'].split('BLOG-FEED-START')[1].split('BLOG-FEED-END')[0];
+        const lede = (indexFeed.match(/<p class="section-lede reveal">([^<]+)<\/p>/) || [])[1] || '';
+        if (lede !== `${blogDesc} Newest first.`) problems.push(`index #blog lede = ${JSON.stringify(lede)}`);
+        if (/\b(?:\d+|One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten|Eleven|Twelve)\s+posts\s+on what breaks/i.test(lede)) {
+            problems.push('index #blog lede has numeric post count');
+        }
+        if (problems.length === 0) {
+            pass('SEO: count-free blog wording', 'blog meta/OG/Twitter/JSON-LD + index #blog lede use "Posts on what breaks…" with no number');
+        } else {
+            fail('SEO: count-free blog wording', problems.join('; '));
+        }
+    } catch (error) {
+        fail('SEO: count-free blog wording', `Error: ${error.message}`);
+    }
+}
+
 async function testDevServerCleanUrls() {
     const { spawn } = require('child_process');
     const TEST_PORT = '8123';
@@ -672,6 +1275,21 @@ async function runTests() {
 
     // Test 9: Blog system
     await testBlogSystem();
+
+    console.log('');
+
+    // Test 9b: Sitemap, crawl directives, workflow parity
+    await testSeoCrawlAndWorkflow();
+
+    console.log('');
+
+    // Test 9c: Page heads and structured data
+    await testSeoHeadsAndStructuredData();
+
+    console.log('');
+
+    // Test 9d: Cross-page audit
+    await testSeoAudit();
 
     console.log('');
 

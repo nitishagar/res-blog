@@ -23,6 +23,7 @@ const QUEUE_PATH = path.join(ROOT, 'posts/queue.json');
 const TEMPLATE_PATH = path.join(ROOT, 'scripts/post-template.html');
 const BACKFILL_PATH = path.join(ROOT, 'posts/medium-backfill.json');
 const INDEX_PATH = path.join(ROOT, 'index.html');
+const DEFAULT_COVER = '/posts/covers/your-repo-was-built-for-humans.jpg';
 
 function read(p) {
     return fs.readFileSync(p, 'utf8');
@@ -34,6 +35,10 @@ function escHtml(s) {
 
 function escXml(s) {
     return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function jsonForScript(obj) {
+    return JSON.stringify(obj).replace(/</g, '\\u003c');
 }
 
 // --- Frontmatter: tiny `key: value` parser, [a, b] values become arrays. ---
@@ -194,11 +199,6 @@ function fmtShort(iso) {
     return `${months[m - 1]} ${d}, ${y}`;
 }
 
-function countWord(n) {
-    return ['One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight',
-        'Nine', 'Ten', 'Eleven', 'Twelve'][n - 1] || String(n);
-}
-
 // Cover art for a published slug, or null (covers live at posts/covers/<slug>.jpg|png).
 function coverFor(slug) {
     for (const ext of ['.jpg', '.png']) {
@@ -276,8 +276,7 @@ function fillArchive(olderPublished, backfill, cap = 7) {
 
 function renderFeed(published, backfill, series) {
     const newest = published[0];
-    const total = 7 + published.length;
-    const lede = `<p class="section-lede reveal">${countWord(total)} posts on what breaks when agents meet production — each one from a real incident, each with a checklist. Newest first.</p>`;
+    const lede = `<p class="section-lede reveal">Posts on what breaks when agents meet production — each one from a real incident, each with a checklist. Newest first.</p>`;
     const archive = fillArchive(published.slice(1), backfill);
     const slides = buildSlides(published.filter(p => p.no != null), backfill);
     return lede + '\n' + featureCard(newest, slides) + `
@@ -303,7 +302,23 @@ function replaceRegion(html, start, end, content) {
 // --- Standalone blog index page --------------------------------------------
 function renderBlogPage(site, published, backfill, series) {
     const newest = published[0];
-    const total = 7 + published.length;
+    const description = 'Posts on what breaks when agents meet production — each one from a real incident, each with a checklist.';
+    const cover = (newest && coverFor(newest.slug)) || DEFAULT_COVER;
+    const image = `${site}${cover}`;
+    const blogLd = jsonForScript({
+        "@context": "https://schema.org",
+        "@type": "Blog",
+        "name": "Writing — Nitish Agarwal",
+        "description": description,
+        "url": `${site}/blog`,
+        "image": image,
+        "blogPost": published.map(p => ({
+            "@type": "BlogPosting",
+            "headline": p.title,
+            "url": `${site}${p.url}`,
+            "datePublished": p.iso
+        }))
+    });
     const items = published.map(archiveItemSelf);
     const f = backfill.featured;
     items.push(archiveItemExt(f.no, f.title, f.short, f.url));
@@ -314,13 +329,21 @@ function renderBlogPage(site, published, backfill, series) {
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Writing — Nitish Agarwal</title>
-    <meta name="description" content="${countWord(total)} posts on what breaks when agents meet production — each one from a real incident, each with a checklist.">
+    <meta name="description" content="${escHtml(description)}">
     <link rel="canonical" href="${site}/blog">
+    <meta property="og:site_name" content="Nitish Agarwal">
     <meta property="og:title" content="Writing — Nitish Agarwal">
-    <meta property="og:description" content="Agent reliability: evals, escalation queues, and multi-agent systems in production.">
+    <meta property="og:description" content="${escHtml(description)}">
     <meta property="og:type" content="website">
     <meta property="og:url" content="${site}/blog">
-    <meta name="twitter:card" content="summary">
+    <meta property="og:image" content="${image}">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="Writing — Nitish Agarwal">
+    <meta name="twitter:description" content="${escHtml(description)}">
+    <meta name="twitter:image" content="${image}">
+    <script type="application/ld+json">
+${blogLd}
+    </script>
     <link rel="stylesheet" href="/styles.css">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -383,11 +406,11 @@ ${featureCard(newest, buildSlides(published.filter(p => p.no != null), backfill)
 
 // --- Sitemap + feed --------------------------------------------------------
 function renderSitemap(site, published) {
-    const urls = [`  <url>\n    <loc>${site}/</loc>\n    <changefreq>weekly</changefreq>\n    <priority>1.0</priority>\n  </url>`,
-        `  <url>\n    <loc>${site}/blog</loc>\n    <changefreq>weekly</changefreq>\n    <priority>0.9</priority>\n  </url>`];
-    for (const p of published) {
-        urls.push(`  <url>\n    <loc>${site}${p.url}</loc>\n    <lastmod>${p.iso}</lastmod>\n    <changefreq>monthly</changefreq>\n    <priority>0.8</priority>\n  </url>`);
-    }
+    const newest = published.map(p => p.iso).filter(Boolean).sort().slice(-1)[0];
+    const entry = (loc, lastmod) => `  <url>\n    <loc>${escXml(loc)}</loc>` +
+        (lastmod ? `\n    <lastmod>${escXml(lastmod)}</lastmod>` : '') + `\n  </url>`;
+    const urls = [entry(`${site}/`, newest), entry(`${site}/blog`, newest)];
+    for (const p of published) urls.push(entry(`${site}${p.url}`, p.iso));
     return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join('\n')}\n</urlset>\n`;
 }
 
@@ -398,13 +421,10 @@ function renderFeedXml(site, published) {
 }
 
 // --- Render one post -------------------------------------------------------
-function renderPost(queue, entry, iso) {
-    const draftPath = path.join(ROOT, entry.source);
-    if (!fs.existsSync(draftPath)) throw new Error(`Draft not found: ${entry.source}`);
-    const { fm, body } = parseFrontmatter(read(draftPath));
-    const html = renderBody(body);
+function renderPostPage(queue, entry, fm, body, iso) {
     const url = `/posts/${entry.slug}`;
     const canonical = `${queue.site}${url}`;
+    const coverUrl = `${queue.site}/${fm.cover}`;
 
     const published = queue.posts
         .filter(p => p.status === 'published' && p.no != null)
@@ -424,21 +444,42 @@ function renderPost(queue, entry, iso) {
         : '';
     const tags = Array.isArray(fm.tags) ? fm.tags : [fm.tags];
     const tagsHtml = `<ul class="tag-row">${tags.map(t => `<li><span class="mono-tag">${escHtml(t)}</span></li>`).join('')}</ul>`;
+    const html = renderBody(body);
+    const postLd = jsonForScript({
+        "@context": "https://schema.org",
+        "@type": "BlogPosting",
+        "headline": fm.title,
+        "description": fm.dek,
+        "url": canonical,
+        "datePublished": iso,
+        "dateModified": iso,
+        "author": { "@type": "Person", "name": "Nitish Agarwal", "url": `${queue.site}/` },
+        "publisher": { "@type": "Person", "name": "Nitish Agarwal", "url": `${queue.site}/` },
+        "image": coverUrl,
+        "mainEntityOfPage": { "@type": "WebPage", "@id": canonical }
+    });
 
     let page = read(TEMPLATE_PATH);
     const subs = {
         TITLE: escHtml(fm.title), DEK: escHtml(fm.dek),
         DATE: fmtDate(iso), DATE_ISO: iso,
         SERIES_TAG: entry.no != null ? `${escHtml(queue.series)} · No. ${entry.no}` : escHtml(entry.tag || 'Field notes'),
-        CANONICAL_URL: canonical, COVER_URL: `${queue.site}/${fm.cover}`,
+        CANONICAL_URL: canonical, COVER_URL: coverUrl,
         HERO_FIGURE: hero, TAGS_HTML: tagsHtml, READ_TIME: readTimeMd(body),
-        CONTENT_HTML: html, PREV_LINK: prevLink, NEXT_LINK: nextLink,
+        CONTENT_HTML: html, JSON_LD: postLd, PREV_LINK: prevLink, NEXT_LINK: nextLink,
         EA_PUBLISHER: ''
     };
     for (const [k, v] of Object.entries(subs)) page = page.split(`{{${k}}}`).join(v);
     if (/\{\{[A-Z_]+\}\}/.test(page)) throw new Error('Unresolved template tokens after render.');
-    fs.writeFileSync(path.join(ROOT, 'posts', `${entry.slug}.html`), page);
+    return page;
+}
 
+function renderPost(queue, entry, iso) {
+    const draftPath = path.join(ROOT, entry.source);
+    if (!fs.existsSync(draftPath)) throw new Error(`Draft not found: ${entry.source}`);
+    const { fm, body } = parseFrontmatter(read(draftPath));
+    const page = renderPostPage(queue, entry, fm, body, iso);
+    fs.writeFileSync(path.join(ROOT, 'posts', `${entry.slug}.html`), page);
     entry.title = fm.title;
     entry.dek = fm.dek;
     return entry;
@@ -484,7 +525,7 @@ function check() {
         throw new Error('queue.json must define site + a non-empty posts array.');
     }
     const template = read(TEMPLATE_PATH);
-    for (const t of ['TITLE', 'CONTENT_HTML', 'CANONICAL_URL', 'EA_PUBLISHER', 'PREV_LINK', 'NEXT_LINK']) {
+    for (const t of ['TITLE', 'CONTENT_HTML', 'CANONICAL_URL', 'JSON_LD', 'EA_PUBLISHER', 'PREV_LINK', 'NEXT_LINK']) {
         if (!template.includes(`{{${t}}}`)) throw new Error(`Template is missing {{${t}}}.`);
     }
     const backfill = JSON.parse(read(BACKFILL_PATH));
@@ -529,4 +570,6 @@ function main(argv) {
     console.log(`published ${next.slug} (No. ${next.no}) -> posts/${next.slug}.html`);
 }
 
-main(process.argv.slice(2));
+if (require.main === module) main(process.argv.slice(2));
+
+module.exports = { escXml, renderSitemap, renderPostPage };
