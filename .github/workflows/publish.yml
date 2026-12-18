@@ -28,7 +28,7 @@ jobs:
         run: |
           git config user.name 'res-blog-publisher'
           git config user.email 'res-blog-publisher@users.noreply.github.com'
-          git add index.html sitemap.xml feed.xml posts/queue.json posts/*.html posts/covers/
+          git add index.html blog.html sitemap.xml feed.xml posts/queue.json posts/*.html posts/covers/
           git diff --cached --quiet && echo 'nothing to commit' && exit 0
           git commit -m "publish: $(node -e "console.log(require('./posts/queue.json').posts.filter(p=>p.status==='published').slice(-1)[0].slug)")"
           git push

@@ -6,3 +6,14 @@ scripts/
 .git/
 .gitignore
 posts/drafts/
+.github/
+.nojekyll
+.assetsignore
+README.md
+CLAUDE.md
+package.json
+amplify.yml
+wrangler.jsonc
+posts/queue.json
+posts/medium-backfill.json
+posts/covers/STYLE.md
