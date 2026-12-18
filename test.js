@@ -1100,6 +1100,43 @@ async function testSeoAudit() {
     } catch (error) {
         fail('SEO: no trackers/CSP intact', `Error: ${error.message}`);
     }
+
+    try {
+        const problems = [];
+        const blogDesc = 'Posts on what breaks when agents meet production — each one from a real incident, each with a checklist.';
+        const blogHtml = contents['blog.html'];
+        const fields = {
+            'meta description': metaContent(blogHtml, 'description'),
+            'og:description': metaContent(blogHtml, 'og:description'),
+            'twitter:description': metaContent(blogHtml, 'twitter:description')
+        };
+        for (const [label, value] of Object.entries(fields)) {
+            if (value !== blogDesc) problems.push(`blog ${label} = ${JSON.stringify(value)}`);
+            if (/\b(?:\d+|One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten|Eleven|Twelve)\s+posts\s+on what breaks/i.test(value || '')) {
+                problems.push(`blog ${label} has numeric post count`);
+            }
+        }
+        const blogLdRaw = (blogHtml.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/) || [])[1] || '';
+        try {
+            const blogLd = JSON.parse(blogLdRaw);
+            if (blogLd.description !== blogDesc) problems.push(`blog Blog JSON-LD description = ${JSON.stringify(blogLd.description)}`);
+        } catch (error) {
+            problems.push(`blog Blog JSON-LD unparsable: ${error.message}`);
+        }
+        const indexFeed = contents['index.html'].split('BLOG-FEED-START')[1].split('BLOG-FEED-END')[0];
+        const lede = (indexFeed.match(/<p class="section-lede reveal">([^<]+)<\/p>/) || [])[1] || '';
+        if (lede !== `${blogDesc} Newest first.`) problems.push(`index #blog lede = ${JSON.stringify(lede)}`);
+        if (/\b(?:\d+|One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten|Eleven|Twelve)\s+posts\s+on what breaks/i.test(lede)) {
+            problems.push('index #blog lede has numeric post count');
+        }
+        if (problems.length === 0) {
+            pass('SEO: count-free blog wording', 'blog meta/OG/Twitter/JSON-LD + index #blog lede use "Posts on what breaks…" with no number');
+        } else {
+            fail('SEO: count-free blog wording', problems.join('; '));
+        }
+    } catch (error) {
+        fail('SEO: count-free blog wording', `Error: ${error.message}`);
+    }
 }
 
 async function testDevServerCleanUrls() {

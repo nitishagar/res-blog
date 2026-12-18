@@ -199,11 +199,6 @@ function fmtShort(iso) {
     return `${months[m - 1]} ${d}, ${y}`;
 }
 
-function countWord(n) {
-    return ['One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight',
-        'Nine', 'Ten', 'Eleven', 'Twelve'][n - 1] || String(n);
-}
-
 // Cover art for a published slug, or null (covers live at posts/covers/<slug>.jpg|png).
 function coverFor(slug) {
     for (const ext of ['.jpg', '.png']) {
@@ -281,8 +276,7 @@ function fillArchive(olderPublished, backfill, cap = 7) {
 
 function renderFeed(published, backfill, series) {
     const newest = published[0];
-    const total = 7 + published.length;
-    const lede = `<p class="section-lede reveal">${countWord(total)} posts on what breaks when agents meet production — each one from a real incident, each with a checklist. Newest first.</p>`;
+    const lede = `<p class="section-lede reveal">Posts on what breaks when agents meet production — each one from a real incident, each with a checklist. Newest first.</p>`;
     const archive = fillArchive(published.slice(1), backfill);
     const slides = buildSlides(published.filter(p => p.no != null), backfill);
     return lede + '\n' + featureCard(newest, slides) + `
@@ -308,8 +302,7 @@ function replaceRegion(html, start, end, content) {
 // --- Standalone blog index page --------------------------------------------
 function renderBlogPage(site, published, backfill, series) {
     const newest = published[0];
-    const total = 7 + published.length;
-    const description = `${countWord(total)} posts on what breaks when agents meet production — each one from a real incident, each with a checklist.`;
+    const description = 'Posts on what breaks when agents meet production — each one from a real incident, each with a checklist.';
     const cover = (newest && coverFor(newest.slug)) || DEFAULT_COVER;
     const image = `${site}${cover}`;
     const blogLd = jsonForScript({
